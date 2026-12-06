@@ -164,3 +164,173 @@ def test_fetch_before_permit_http(client):
     client.post("/jobs/job-gate/preserve")
     got = client.get("/jobs/job-gate/slots/5")
     assert got.status_code == 409
+
+
+def _create_many(client, job_id: str, count: int, quota: int) -> None:
+    """Build 16-slot images where every slot is retired-unique."""
+    def record(index: int, seed: int) -> bytes:
+        text = f"seed={seed} slot={index};".encode()
+        body = (text * (SLOT_SIZE // len(text) + 1))[: SLOT_SIZE - 8]
+        return body + index.to_bytes(4, "big") + seed.to_bytes(4, "big")
+
+    triple = {
+        name: b"".join(record(i, seed) for i in range(count))
+        for name, seed in (("snapshot", 1), ("retired", 2), ("kept", 3))
+    }
+    paths = {}
+    for name, data in triple.items():
+        path = client.tmp / f"{name}-many.bin"
+        path.write_bytes(data)
+        paths[name] = str(path)
+    resp = client.post(
+        "/jobs",
+        json={
+            "job_id": job_id,
+            "snapshot_path": paths["snapshot"],
+            "retired_path": paths["retired"],
+            "kept_path": paths["kept"],
+            "quota_bytes": quota,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+
+
+def test_preserve_max_redo_slots_query_and_bounded_writes(client, monkeypatch):
+    import app.volume as volume_module
+    from pathlib import Path
+
+    _create_many(client, "job-batch", 10, 10 * SLOT_SIZE)
+    original = volume_module._atomic_write_json
+    counter = {"n": 0}
+
+    def counting(path, payload):
+        if Path(path).name == "manifest.json":
+            counter["n"] += 1
+        return original(path, payload)
+
+    monkeypatch.setattr(volume_module, "_atomic_write_json", counting)
+    counter["n"] = 0
+    body = client.post(
+        "/jobs/job-batch/preserve", params={"max_redo_slots": 3}
+    ).json()
+    assert body["stored_now"] == list(range(10))
+    assert body["complete"] is True
+    assert body["max_redo_slots"] == 3
+    assert body["manifest_writes"] == 4  # ceil(10/3)
+    assert counter["n"] == 4
+    assert body["quota_used"] == 10 * SLOT_SIZE
+
+    summary = client.get("/jobs/job-batch").json()
+    assert summary["stored_slots"] == list(range(10))
+    assert summary["pending_slots"] == []
+    assert summary["quota_remaining"] == 0
+    assert client.post("/jobs/job-batch/permit").status_code == 200
+
+
+def test_preserve_rejects_non_positive_max_redo_slots(client):
+    _create_many(client, "job-bad-n", 3, 3 * SLOT_SIZE)
+    for bad in (0, -4):
+        resp = client.post(
+            "/jobs/job-bad-n/preserve", params={"max_redo_slots": bad}
+        )
+        assert resp.status_code == 422, resp.text
+    body = client.post(
+        "/jobs/job-bad-n/preserve", json={"max_redo_slots": 0}
+    )
+    assert body.status_code == 422, body.text
+
+
+def test_preserve_defaults_to_32_and_accepts_json_body(client):
+    _create_many(client, "job-default-n", 10, 10 * SLOT_SIZE)
+    default = client.post("/jobs/job-default-n/preserve").json()
+    assert default["max_redo_slots"] == 32
+    assert default["manifest_writes"] == 1  # ceil(10/32)
+    assert default["complete"] is True
+
+    _create_many(client, "job-body-n", 10, 10 * SLOT_SIZE)
+    by_body = client.post(
+        "/jobs/job-body-n/preserve", json={"max_redo_slots": 3}
+    ).json()
+    assert by_body["max_redo_slots"] == 3
+    assert by_body["manifest_writes"] == 4  # ceil(10/3)
+
+
+def test_restart_resumes_only_uncommitted_slots_and_charges_once(client, monkeypatch):
+    import app.volume as volume_module
+    from pathlib import Path
+
+    _create_many(client, "job-resume", 9, 9 * SLOT_SIZE)
+    original = volume_module._atomic_write_json
+    calls = {"n": 0}
+
+    def die_on_final_checkpoint(path, payload):
+        if Path(path).name == "manifest.json":
+            calls["n"] += 1
+            if calls["n"] == 3:  # checkpoints at 3 and 6 already landed
+                raise OSError("simulated process death")
+        return original(path, payload)
+
+    monkeypatch.setattr(volume_module, "_atomic_write_json", die_on_final_checkpoint)
+    first = client.post(
+        "/jobs/job-resume/preserve", params={"max_redo_slots": 3}
+    ).json()
+    assert first["stored_now"] == [0, 1, 2, 3, 4, 5]
+    assert first["stored_total"] == [0, 1, 2, 3, 4, 5]
+    assert first["pending_slots"] == [6, 7, 8]
+    assert first["manifest_writes"] == 2
+
+    # A fresh TestClient/store restart sees only the committed progress.
+    with TestClient(app) as restarted:
+        restarted.paths = client.paths
+        restarted.tmp = client.tmp
+        shown = restarted.get("/jobs/job-resume").json()
+        assert shown["stored_slots"] == [0, 1, 2, 3, 4, 5]
+        assert shown["pending_slots"] == [6, 7, 8]
+        second = restarted.post(
+            "/jobs/job-resume/preserve", params={"max_redo_slots": 3}
+        ).json()
+        assert second["stored_now"] == [6, 7, 8]
+        assert second["stored_total"] == list(range(9))
+        assert second["quota_used"] == 9 * SLOT_SIZE  # each slot charged once
+        assert second["manifest_writes"] == 1
+        assert restarted.post("/jobs/job-resume/permit").status_code == 200
+
+
+def test_query_shows_last_committed_progress_when_commit_fails(client, monkeypatch):
+    import app.volume as volume_module
+    from pathlib import Path
+
+    _create_many(client, "job-commit-fail", 6, 6 * SLOT_SIZE)
+    original = volume_module._atomic_write_json
+
+    def always_fail(path, payload):
+        if Path(path).name == "manifest.json":
+            raise OSError("simulated manifest fault")
+        return original(path, payload)
+
+    monkeypatch.setattr(volume_module, "_atomic_write_json", always_fail)
+    result = client.post("/jobs/job-commit-fail/preserve", params={"max_redo_slots": 2}).json()
+    assert result["stored_now"] == []
+    assert result["manifest_writes"] == 0
+    assert result["errors"][0]["error"] == "progress_commit_failed"
+
+    shown = client.get("/jobs/job-commit-fail").json()
+    assert shown["stored_slots"] == []
+    assert shown["pending_slots"] == list(range(6))
+    assert shown["quota_used"] == 0
+
+
+def test_single_slot_preserve_and_permit_use_committed_progress(client):
+    _create_many(client, "job-single", 6, 6 * SLOT_SIZE)
+    first = client.post("/jobs/job-single/slots/2/preserve")
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["stored_total"] == [2]
+    assert body["pending_slots"] == [0, 1, 3, 4, 5]
+    assert body["quota_used"] == SLOT_SIZE
+
+    denied = client.post("/jobs/job-single/permit")
+    assert denied.status_code == 409  # only slot 2 is committed
+
+    assert client.post("/jobs/job-single/slots/2/preserve").status_code == 200
+    assert client.get("/jobs/job-single").json()["quota_used"] == SLOT_SIZE  # no double charge

@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from .volume import (
+    DEFAULT_MAX_REDO_SLOTS,
     DEFAULT_VOLUME_DIR,
     VOLUME_DIR_ENV,
     JobNotFound,
@@ -56,6 +57,14 @@ class JobSummary(BaseModel):
     permit: Optional[dict] = None
 
 
+class PreserveRequest(BaseModel):
+    max_redo_slots: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="N, positive integer; defaults to 32.",
+    )
+
+
 class PreserveResponse(BaseModel):
     job_id: str
     stored_now: List[int]
@@ -65,6 +74,8 @@ class PreserveResponse(BaseModel):
     quota_used: int
     quota_remaining: int
     complete: bool
+    max_redo_slots: int
+    manifest_writes: int
 
 
 @app.get("/health")
@@ -94,9 +105,25 @@ def get_job(job_id: str) -> JobSummary:
 
 
 @app.post("/jobs/{job_id}/preserve", response_model=PreserveResponse)
-def preserve(job_id: str) -> PreserveResponse:
+def preserve(
+    job_id: str,
+    max_redo_slots: int = Query(
+        DEFAULT_MAX_REDO_SLOTS,
+        ge=1,
+        description=(
+            "N: at most this many newly committed slots may need to be redone "
+            "after a service interruption.  The manifest is rewritten at most "
+            "ceil(M/N) times for M freshly committed slots."
+        ),
+    ),
+    body: Optional[PreserveRequest] = Body(default=None),
+) -> PreserveResponse:
+    # A JSON body, when present, overrides the query parameter; both are
+    # optional so ``POST .../preserve`` with no arguments uses the default.
+    if body is not None and body.max_redo_slots is not None:
+        max_redo_slots = body.max_redo_slots
     try:
-        result = store().store_all(job_id)
+        result = store().store_all(job_id, max_redo_slots=max_redo_slots)
     except JobNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except VolumeError as exc:
@@ -109,26 +136,32 @@ def preserve_one(job_id: str, index: int) -> dict:
     try:
         record = store().store_slot(job_id, index)
         volume = store()
+        progress = volume.progress(job_id)
         return {
             "job_id": job_id,
             "index": record.index,
             "sha256": record.sha256,
             "size": record.size,
-            "stored_total": volume.stored_slots(job_id),
-            "quota_used": volume.quota_used(job_id),
-            "quota_remaining": volume.quota_remaining(job_id),
-            "pending_slots": volume.pending_slots(job_id),
+            "stored_total": progress["stored_slots"],
+            "pending_slots": progress["pending_slots"],
+            "quota_used": progress["quota_used"],
+            "quota_remaining": progress["quota_remaining"],
+            "complete": progress["complete"],
         }
     except JobNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except QuotaExceeded as exc:
+        try:
+            stored_total = store().stored_slots(job_id)
+        except JobNotFound:  # pragma: no cover - already checked above
+            stored_total = []
         raise HTTPException(
             status_code=409,
             detail={
                 "error": "quota_exceeded",
                 "needed": exc.needed,
                 "remaining": exc.remaining,
-                "stored_total": store().stored_slots(job_id),
+                "stored_total": stored_total,
             },
         ) from exc
     except VolumeError as exc:
@@ -186,18 +219,17 @@ def _summary(job_id: str, missing_status: int = 404) -> JobSummary:
     try:
         volume = store()
         job = volume.get_job(job_id)
-        stored = volume.stored_slots(job_id)
-        pending = volume.pending_slots(job_id)
+        progress = volume.progress(job_id)
     except JobNotFound as exc:
         raise HTTPException(status_code=missing_status, detail=str(exc)) from exc
     return JobSummary(
         job_id=job_id,
         quota_bytes=job.quota_bytes,
         slots=[r.index for r in job.slots],
-        stored_slots=stored,
-        pending_slots=pending,
-        quota_used=volume.quota_used(job_id),
-        quota_remaining=volume.quota_remaining(job_id),
-        complete=not pending,
+        stored_slots=progress["stored_slots"],
+        pending_slots=progress["pending_slots"],
+        quota_used=progress["quota_used"],
+        quota_remaining=progress["quota_remaining"],
+        complete=progress["complete"],
         permit=volume.get_permit(job_id),
     )

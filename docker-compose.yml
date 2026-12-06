@@ -39,6 +39,21 @@ services:
       - rescue-work:/work
     entrypoint: ["/app/demo/run_demo.sh"]
 
+  demo-batch:
+    build: .
+    image: waveform-rescue:local
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    user: "0:0"
+    environment:
+      API: http://api:8000
+      WORK: /work/batch-demo
+    volumes:
+      - rescue-work:/work
+    entrypoint: ["/app/demo/run_batch_demo.sh"]
+
 volumes:
   preserve-volume:
   rescue-work:

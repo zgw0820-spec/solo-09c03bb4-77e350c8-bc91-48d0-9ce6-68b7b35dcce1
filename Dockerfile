@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY demo ./demo
-RUN chmod +x /app/demo/run_demo.sh
+RUN chmod +x /app/demo/run_demo.sh /app/demo/run_batch_demo.sh
 
 RUN useradd --create-home --uid 10001 rescue \
  && mkdir -p /volume /work \

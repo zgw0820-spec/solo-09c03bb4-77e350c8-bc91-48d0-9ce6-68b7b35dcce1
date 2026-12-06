@@ -12,12 +12,26 @@ Design notes
   slot file is only accepted once its length and hash match the frozen
   original bytes.  Re-running a job skips slots already in the manifest, so
   the quota is charged exactly once per slot.
+* Batch preservation does not rewrite the whole manifest per slot.  Verified
+  slots are buffered and folded into the manifest in checkpoints every
+  ``max_redo_slots`` slots (plus one final checkpoint for the remainder), so
+  a fault-free run committing ``M`` slots writes the manifest at most
+  ``ceil(M / max_redo_slots)`` times.  ``max_redo_slots`` (N, default 32) is
+  exactly the worst-case number of slots a service interruption can force us
+  to redo: at most one unfinished batch is lost.
+* A checkpoint failure leaves the previous manifest intact; reads derive
+  stored/pending/quota from that last successfully committed snapshot.  Slots
+  whose files were written but whose checkpoint did not land are treated as
+  uncommitted and are redone after a restart, consuming quota only when their
+  checkpoint commits.
 * ``quota_bytes`` is measured against the original record bytes.  Each
   distinct slot consumes exactly ``SLOT_SIZE`` bytes of the quota.
 * Issuing a retirement permit is gated on reading *every* frozen slot back
   from the volume and byte-comparing it with the frozen original.  The
   permit, the frozen bytes and the manifest live on the volume, so slots can
   be fetched after the source images are gone.
+* Legacy volumes (manifests without checkpoint metadata) are read as-is and
+  resumed without migration.
 """
 
 from __future__ import annotations
@@ -39,6 +53,7 @@ from .layout import (
 
 VOLUME_DIR_ENV = "RESCUE_VOLUME_DIR"
 DEFAULT_VOLUME_DIR = "preserve-volume"
+DEFAULT_MAX_REDO_SLOTS = 32
 
 
 class VolumeError(RuntimeError):
@@ -56,6 +71,10 @@ class QuotaExceeded(VolumeError):
         super().__init__(
             f"slot needs {needed} bytes but only {remaining} quota bytes remain"
         )
+
+
+class ManifestCommitFailed(VolumeError):
+    """The checkpoint write did not land; earlier manifests remain authoritative."""
 
 
 def sha256_hex(data: bytes) -> str:
@@ -271,14 +290,16 @@ class VolumeStore:
             raise JobNotFound(f"job {job_id} has no manifest")
         return json.loads(path.read_text())
 
-    def _stored(self, job_id: str) -> Dict[int, SlotRecord]:
-        manifest = self._manifest(job_id)
+    def _stored_from_manifest(self, manifest: dict) -> Dict[int, SlotRecord]:
         return {
             int(idx): SlotRecord(
                 index=int(idx), sha256=entry["sha256"], size=int(entry["size"])
             )
             for idx, entry in manifest.get("stored", {}).items()
         }
+
+    def _stored(self, job_id: str) -> Dict[int, SlotRecord]:
+        return self._stored_from_manifest(self._manifest(job_id))
 
     def stored_slots(self, job_id: str) -> List[int]:
         return sorted(self._stored(job_id))
@@ -295,89 +316,210 @@ class VolumeStore:
         stored = self._stored(job_id)
         return [r.index for r in job.slots if r.index not in stored]
 
-    # -- the work ---------------------------------------------------------
-    def store_slot(self, job_id: str, index: int) -> SlotRecord:
-        """Copy one frozen slot onto the volume.
+    def progress(self, job_id: str) -> dict:
+        """One consistent progress view derived from a single manifest read.
 
-        Idempotent: an already-stored slot is returned untouched and does not
-        consume quota again.
+        Queries use this so stored/pending/quota all describe the same
+        committed snapshot, even if another request is mid-checkpoint.
+        """
+        job = self.get_job(job_id)
+        stored = self._stored(job_id)
+        pending = [r.index for r in job.slots if r.index not in stored]
+        used = sum(r.size for r in stored.values())
+        return {
+            "stored_slots": sorted(stored),
+            "pending_slots": pending,
+            "quota_used": used,
+            "quota_remaining": job.quota_bytes - used,
+            "complete": not pending,
+        }
+
+    # -- the work ---------------------------------------------------------
+    def _write_and_verify_slot(self, job_id: str, record: SlotRecord, data: bytes) -> None:
+        """Atomically write one slot and accept it only after read-back.
+
+        A failed read-back leaves neither a committed manifest entry nor a
+        usable slot file.  The slot is only *committed* when a later
+        checkpoint folds it into ``manifest.json``.
+        """
+        target = self._slot_path(job_id, record.index)
+        try:
+            _atomic_write_bytes(target, data)
+        except OSError as exc:
+            raise VolumeError(f"slot {record.index} write failed: {exc}") from exc
+        try:
+            written = target.read_bytes()
+        except OSError as exc:
+            raise VolumeError(f"slot {record.index} read-back failed: {exc}") from exc
+        if sha256_hex(written) != record.sha256:
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                pass
+            raise VolumeError(f"slot {record.index} failed read-back verification")
+
+    @staticmethod
+    def _add_to_manifest(manifest: dict, records: List[SlotRecord]) -> None:
+        stored = manifest.setdefault("stored", {})
+        for record in records:
+            stored[str(record.index)] = {
+                "sha256": record.sha256,
+                "size": record.size,
+            }
+
+    def _commit_manifest(self, job_id: str, manifest: dict) -> None:
+        """Atomically replace the manifest; on failure the previous one stays."""
+        try:
+            _atomic_write_json(self._manifest_path(job_id), manifest)
+        except OSError as exc:
+            raise ManifestCommitFailed(
+                f"could not commit progress for job {job_id}: {exc}"
+            ) from exc
+
+    def store_slot(self, job_id: str, index: int) -> SlotRecord:
+        """Copy one frozen slot onto the volume and commit it.
+
+        Idempotent: an already-committed slot is returned untouched and does
+        not consume quota again.  Judgement is against committed progress
+        only, so a slot file left by an interrupted batch is redone.
         """
         with self._lock:
             job = self.get_job(job_id)
             record = self._record(job, index)
-            stored = self._stored(job_id)
+            manifest = self._manifest(job_id)
+            stored = self._stored_from_manifest(manifest)
             if index in stored:
                 return stored[index]
 
             data = self._frozen_original(job, index)
-            size = len(data)
-            if size != record.size:
+            if len(data) != record.size:
                 raise VolumeError(f"slot {index} size drift on source image")
 
             used = sum(r.size for r in stored.values())
             remaining = job.quota_bytes - used
-            if size > remaining:
-                raise QuotaExceeded(size, remaining)
+            if len(data) > remaining:
+                raise QuotaExceeded(len(data), remaining)
 
-            target = self._slot_path(job_id, index)
-            _atomic_write_bytes(target, data)
-            # Read back and hash before accepting the write.
-            written = target.read_bytes()
-            if sha256_hex(written) != record.sha256:
-                try:
-                    target.unlink()
-                except FileNotFoundError:
-                    pass
-                raise VolumeError(f"slot {index} failed read-back verification")
+            self._write_and_verify_slot(job_id, record, data)
+            self._add_to_manifest(manifest, [record])
+            self._commit_manifest(job_id, manifest)
+            return SlotRecord(index=index, sha256=record.sha256, size=len(data))
 
-            manifest = self._manifest(job_id)
-            manifest.setdefault("stored", {})[str(index)] = {
-                "sha256": record.sha256,
-                "size": size,
-            }
-            _atomic_write_json(self._manifest_path(job_id), manifest)
-            return SlotRecord(index=index, sha256=record.sha256, size=size)
+    def store_all(
+        self, job_id: str, max_redo_slots: int = DEFAULT_MAX_REDO_SLOTS
+    ) -> dict:
+        """Preserve every pending slot, committing progress in checkpoints.
 
-    def store_all(self, job_id: str) -> dict:
-        """Attempt every pending slot, stopping cleanly on quota exhaustion.
+        Verified slots are buffered and folded into the manifest every
+        ``max_redo_slots`` slots, plus one final checkpoint for the remainder.
+        A fault-free run that commits ``M`` slots therefore rewrites the
+        manifest at most ``ceil(M / max_redo_slots)`` times, and a service
+        interruption can strand at most one buffered batch (<= N slots) for
+        redo after restart.
 
-        Progress already committed stays committed; failures are reported per
-        slot so a restart can resume from ``pending_slots``.
+        On the first slot read/write failure or quota shortfall the run stops,
+        but every already read-back-verified slot in the current batch is
+        committed first.  If a checkpoint itself fails, the previous
+        committed manifest remains authoritative and the run stops.
         """
+        if (
+            isinstance(max_redo_slots, bool)
+            or not isinstance(max_redo_slots, int)
+            or max_redo_slots < 1
+        ):
+            raise VolumeError("max_redo_slots must be a positive integer")
+
         with self._lock:
             job = self.get_job(job_id)
-            attempted: List[int] = []
+            manifest = self._manifest(job_id)
+            stored = self._stored_from_manifest(manifest)
+            used = sum(r.size for r in stored.values())
+
+            stored_now: List[int] = []  # only slots actually committed
+            buffer: List[SlotRecord] = []
+            buffer_bytes = 0
             errors: List[dict] = []
+            writes = 0
+
+            def checkpoint() -> bool:
+                nonlocal used, buffer_bytes, writes
+                if not buffer:
+                    return True
+                self._add_to_manifest(manifest, buffer)
+                try:
+                    self._commit_manifest(job_id, manifest)
+                except ManifestCommitFailed as exc:
+                    errors.append(
+                        {
+                            "index": buffer[0].index,
+                            "error": "progress_commit_failed",
+                            "detail": str(exc),
+                        }
+                    )
+                    return False
+                writes += 1
+                stored_now.extend(r.index for r in buffer)
+                for record in buffer:
+                    stored[record.index] = record
+                used += buffer_bytes
+                buffer.clear()
+                buffer_bytes = 0
+                return True
+
             for record in job.slots:
-                stored = self._stored(job_id)
                 if record.index in stored:
                     continue
                 try:
-                    self.store_slot(job_id, record.index)
-                    attempted.append(record.index)
-                except QuotaExceeded as exc:
+                    data = self._frozen_original(job, record.index)
+                except VolumeError as exc:
+                    errors.append({"index": record.index, "error": str(exc)})
+                    checkpoint()
+                    break
+                if len(data) != record.size:
+                    errors.append(
+                        {
+                            "index": record.index,
+                            "error": f"slot {record.index} size drift on source image",
+                        }
+                    )
+                    checkpoint()
+                    break
+                remaining = job.quota_bytes - used - buffer_bytes
+                if len(data) > remaining:
                     errors.append(
                         {
                             "index": record.index,
                             "error": "quota_exceeded",
-                            "needed": exc.needed,
-                            "remaining": exc.remaining,
+                            "needed": len(data),
+                            "remaining": remaining,
                         }
                     )
+                    checkpoint()
                     break
+                try:
+                    self._write_and_verify_slot(job_id, record, data)
                 except VolumeError as exc:
-                    errors.append(
-                        {"index": record.index, "error": str(exc)}
-                    )
+                    errors.append({"index": record.index, "error": str(exc)})
+                    checkpoint()
                     break
+                buffer.append(record)
+                buffer_bytes += len(data)
+                if len(buffer) >= max_redo_slots:
+                    if not checkpoint():
+                        break
+            else:
+                checkpoint()
+
             return {
-                "stored_now": attempted,
+                "stored_now": stored_now,
                 "errors": errors,
-                "stored_total": self.stored_slots(job_id),
-                "pending_slots": self.pending_slots(job_id),
-                "quota_used": self.quota_used(job_id),
-                "quota_remaining": self.quota_remaining(job_id),
-                "complete": not self.pending_slots(job_id),
+                "stored_total": sorted(stored),
+                "pending_slots": [r.index for r in job.slots if r.index not in stored],
+                "quota_used": used,
+                "quota_remaining": job.quota_bytes - used,
+                "complete": all(r.index in stored for r in job.slots),
+                "max_redo_slots": max_redo_slots,
+                "manifest_writes": writes,
             }
 
     # -- verification and permit -----------------------------------------
